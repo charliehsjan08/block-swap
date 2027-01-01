@@ -1,4 +1,4 @@
-"""1Q, 2Q, SPAM and decoherence sweeps for the Block SWAP QFT (cross-chip gates modelled as local gates).
+"""1Q, 2Q, SPAM and decoherence sweeps for the Block SWAP QFT (every cross-chip CX is teleported).
 
     python sweep_block_swap.py --quick   # small grid, a few seconds to a minute
     python sweep_block_swap.py           # full grid, intended for a cluster
@@ -55,133 +55,7 @@ def plot_combined_threshold_boundaries(matrices_by_degree, x_values, y_values, x
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-from qiskit import QuantumCircuit, transpile
-from qiskit.circuit.library import QFT, UnitaryGate
-from qiskit.quantum_info import Operator
-
-from src.circuits import create_registers, build_state_preparation
-from src.hardware_noise import get_comprehensive_noise_model
-from src.execution import run_local_simulation
-from src.readout_mitigation import apply_matrix_inversion
-
-def build_block_swap_qft_dd(circuit, data_qubits, approx_degree=4, dd_ratio=0.0, zne_scale=1, phase_drift_per_epoch=0.0):
-    """
-    QFT with Block SWAP routing. Cross-chip gates are modelled as direct local gates
-    (no EPR pair, mid-circuit measurement or feed-forward).
-    """
-    p2l = list(range(8))
-    
-    total_crossings = 4 
-    num_dd_epochs = int(round(dd_ratio * total_crossings))
-    protection_map = ['DD'] * num_dd_epochs + ['None'] * (total_crossings - num_dd_epochs)
-    if len(protection_map) > 0:
-        np.random.shuffle(protection_map)
-
-    def cp_tracked(p_a, p_b):
-        log_a = p2l[p_a]
-        log_b = p2l[p_b]
-        dist = abs(log_a - log_b)
-        
-        keep_gate = True
-        max_allowed_dist = 7 - approx_degree
-            
-        if dist <= max_allowed_dist:
-            angle = np.pi / (2 ** dist)
-            circuit.cp(angle, data_qubits[p_a], data_qubits[p_b])
-
-    def swap_tracked(p_a, p_b):
-        circuit.swap(data_qubits[p_a], data_qubits[p_b])
-        p2l[p_a], p2l[p_b] = p2l[p_b], p2l[p_a]
-
-    for i in range(4):
-        circuit.h(data_qubits[i])
-        for j in range(i + 1, 4):
-            cp_tracked(j, i)
-            
-    circuit.barrier()
-
-    for k in range(4):
-        a = k
-        b = 7 - k
-        
-        cp_tracked(a, b)
-        swap_tracked(a, b)
-        
-        for m in range(4, b):
-            cp_tracked(b, m)
-        for n in range(a + 1, 4):
-            cp_tracked(a, n)
-            
-        if len(protection_map) > 0:
-            strat = protection_map.pop(0)
-            epoch_depth_factor = (total_crossings - len(protection_map))
-            variable_drift = phase_drift_per_epoch * epoch_depth_factor * zne_scale
-            
-            idle_indices = [idx for idx in range(8) if idx not in (a, b)]
-            for idx in idle_indices:
-                phys = data_qubits[idx]
-                if strat == 'DD':
-                    circuit.rz(variable_drift / 2, phys)
-                    circuit.x(phys)
-                    circuit.rz(variable_drift / 2, phys)
-                    circuit.x(phys)
-                else:
-                    circuit.rz(variable_drift, phys)
-                    
-    circuit.barrier()
-
-    for idx_i in range(4):
-        phys_i = 3 - idx_i
-        circuit.h(data_qubits[phys_i])
-        for idx_j in range(idx_i + 1, 4):
-            phys_j = 3 - idx_j
-            cp_tracked(phys_j, phys_i)
-            
-    circuit.barrier()
-    return p2l
-
-def get_zne_mitigated_fidelity_block_swap(test_degree, shots, builder_kwargs, t1_us, t2_us, err_1q, err_2q, spam_err):
-    qr_data_A, qr_comm_A, qr_comm_B, qr_data_B, cr_tele, cr_out = create_registers()
-    data_qubits = [qr_data_A[i] if i < 4 else qr_data_B[i-4] for i in range(8)]
-    V_prep = build_state_preparation(data_qubits)
-    
-    qft_exact = QFT(num_qubits=8, approximation_degree=0, do_swaps=True).reverse_bits()
-    
-    ideal_inverse = QuantumCircuit(8)
-    ideal_inverse.compose(qft_exact.inverse(), inplace=True)
-    ideal_inverse.compose(V_prep.inverse(), inplace=True)
-    inv_gate = UnitaryGate(Operator(ideal_inverse).data, label="Ideal_Uncompute")
-    
-    m3_fidelities = []
-    for scale in [1, 3, 5]:
-        circ = QuantumCircuit(qr_data_A, qr_comm_A, qr_comm_B, qr_data_B, cr_tele, cr_out)
-        circ.compose(V_prep, qubits=data_qubits, inplace=True)
-        circ.barrier()
-        
-        build_block_swap_qft_dd(
-            circ, data_qubits, approx_degree=test_degree, zne_scale=scale, **builder_kwargs
-        )
-        
-        circ.barrier()
-        circ.append(inv_gate, data_qubits)
-        circ.measure(data_qubits, cr_out)
-
-        model = get_comprehensive_noise_model(
-            t1_us=t1_us/scale if not np.isinf(t1_us) else np.inf, 
-            t2_us=t2_us/scale if not np.isinf(t2_us) else np.inf, 
-            pulse_err_1q=err_1q*scale, 
-            pulse_err_2q=err_2q*scale, 
-            spam_error=spam_err*scale
-        )
-        
-        counts = run_local_simulation(circ, noise_model=model, shots=shots)
-        m3_fid = apply_matrix_inversion(counts, shots, p_error=spam_err if spam_err == 0.0 else 0.02)
-        m3_fidelities.append(m3_fid)
-    
-    # Richardson Extrapolation
-    mitigated_fid = (15 * m3_fidelities[0] - 10 * m3_fidelities[1] + 3 * m3_fidelities[2]) / 8
-    return min(max(mitigated_fid, 0), 1.0)
-
+from qft_experiment_harness import get_zne_mitigated_fidelity, build_block_swap_circuit_dd
 
 LOCAL_TEST_MODE = "--quick" in sys.argv
 DEGREES_TO_TEST = [1] if LOCAL_TEST_MODE else list(range(8))
@@ -198,7 +72,7 @@ def produce_2d_heatmap(target_degree, x_values, y_values, x_label, y_label,
     for i, y_val in enumerate(y_values):
         for j, x_val in enumerate(x_values):
             experiment_kwargs = config_mapper(x_val, y_val)
-            fid = get_zne_mitigated_fidelity_block_swap(test_degree=target_degree, shots=SHOTS, **experiment_kwargs)
+            fid = get_zne_mitigated_fidelity(test_degree=target_degree, shots=SHOTS, **experiment_kwargs)
             fidelity_matrix[i, j] = fid
             print(f"  └─ X: {x_tick_format(x_val):>5} | Y: {y_tick_format(y_val):>7} -> Fidelity: {fid*100:5.1f}%")
 
@@ -246,7 +120,7 @@ def run_all_experiments():
         mat_1q[deg] = produce_2d_heatmap(
             deg, x_vals, y_vals_1q, "DD Ratio", "1Q Gate Error (%)",
             lambda x: f"{x:.1f}", lambda y: f"{y*100:.1f}%",
-            lambda x, y: {'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': y, 'err_2q': 0.0, 'spam_err': 0.0},
+            lambda x, y: {'builder_func': build_block_swap_circuit_dd, 'mitigation_target_err': 0.0, 'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': y, 'err_2q': 0.0, 'spam_err': 0.0},
             f"Exp1_BS_1Q_vs_DD_deg{deg}", "Block Swap: 1Q Error vs DD"
         )
         
@@ -254,7 +128,7 @@ def run_all_experiments():
         mat_2q[deg] = produce_2d_heatmap(
             deg, x_vals, y_vals_2q, "DD Ratio", "2Q Gate Error (%)",
             lambda x: f"{x:.1f}", lambda y: f"{y*100:.2f}%",
-            lambda x, y: {'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': 0.0, 'err_2q': y, 'spam_err': 0.0},
+            lambda x, y: {'builder_func': build_block_swap_circuit_dd, 'mitigation_target_err': 0.0, 'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': 0.0, 'err_2q': y, 'spam_err': 0.0},
             f"Exp2_BS_2Q_vs_DD_deg{deg}", "Block Swap: 2Q Error vs DD"
         )
         
@@ -262,7 +136,7 @@ def run_all_experiments():
         mat_spam[deg] = produce_2d_heatmap(
             deg, x_vals, y_vals_spam, "DD Ratio", "SPAM Error (%)",
             lambda x: f"{x:.1f}", lambda y: f"{y*100:.2f}%",
-            lambda x, y: {'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': 0.0, 'err_2q': 0.0, 'spam_err': y},
+            lambda x, y: {'builder_func': build_block_swap_circuit_dd, 'mitigation_target_err': 0.0, 'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': 0.0}, 't1_us': np.inf, 't2_us': np.inf, 'err_1q': 0.0, 'err_2q': 0.0, 'spam_err': y},
             f"Exp3_BS_SPAM_vs_DD_deg{deg}", "Block Swap: SPAM vs DD"
         )
         
@@ -270,7 +144,7 @@ def run_all_experiments():
         mat_dec[deg] = produce_2d_heatmap(
             deg, x_vals, y_vals_dec, "DD Ratio", r"Decoherence Rate $\Gamma = 1/T$ ($1/\mu s$)",
             lambda x: f"{x:.1f}", lambda y: f"inf" if y==0 else f"{int(1.0/y)}us",
-            lambda x, y: {'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': (np.pi / 48) * (y / 0.02) if y > 0 else 0.0}, 't1_us': 1.0/y if y>0 else np.inf, 't2_us': 1.0/y if y>0 else np.inf, 'err_1q': 0.0, 'err_2q': 0.0, 'spam_err': 0.0},
+            lambda x, y: {'builder_func': build_block_swap_circuit_dd, 'mitigation_target_err': 0.0, 'builder_kwargs': {'dd_ratio': x, 'phase_drift_per_epoch': (np.pi / 48) * (y / 0.02) if y > 0 else 0.0}, 't1_us': 1.0/y if y>0 else np.inf, 't2_us': 1.0/y if y>0 else np.inf, 'err_1q': 0.0, 'err_2q': 0.0, 'spam_err': 0.0},
             f"Exp4_BS_Decoherence_vs_DD_deg{deg}", "Block Swap: T1/T2 vs DD"
         )
 
